@@ -21,10 +21,13 @@ static void handle_signal(int sig) {
 
 static const char *beep_name(BuzzerPattern pat) {
     switch (pat) {
+        case BEEP_CLICK:   return "CLICK";
         case BEEP_ALERT:   return "ALERT";
         case BEEP_SICK:    return "SICK";
         case BEEP_SCARED:  return "SCARED";
         case BEEP_LEVELUP: return "LEVELUP";
+        case BEEP_RESET:   return "RESET";
+        case BEEP_STARTUP: return "STARTUP";
         default:           return "OFF";
     }
 }
@@ -32,6 +35,7 @@ static const char *beep_name(BuzzerPattern pat) {
 static void print_usage(const char *prog) {
     printf("Usage: %s [options]\n"
            "  --sim            Run in terminal simulation mode (no board hardware)\n"
+           "  --test-buzzer    Run passive buzzer frequency sweep (gpio492) and exit\n"
            "  --save <path>    Save file path (default: %s)\n"
            "  --i2c <dev>      Override I2C device (default: %s)\n"
            "  --spi <dev>      Override SPI device (default: %s)\n"
@@ -67,11 +71,14 @@ int main(int argc, char **argv) {
     cfg.i2c_dev = NULL;
     cfg.spi_dev = NULL;
 
+    bool test_buzzer = false;
     const char *save_path = DEFAULT_SAVE_PATH;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--sim") == 0) {
             cfg.sim_mode = true;
+        } else if (strcmp(argv[i], "--test-buzzer") == 0) {
+            test_buzzer = true;
         } else if (strcmp(argv[i], "--no-buzzer") == 0) {
             cfg.buzzer_enabled = false;
         } else if (strcmp(argv[i], "--save") == 0 && i + 1 < argc) {
@@ -102,6 +109,12 @@ int main(int argc, char **argv) {
         return 1;
     }
 
+    if (test_buzzer) {
+        pet_hal_test_buzzer(&hal);
+        pet_hal_deinit(&hal);
+        return 0;
+    }
+
     uint64_t now_ms = pet_monotonic_ms();
     PetState pet;
     if (pet_storage_load(&pet, save_path, now_ms) == 0) {
@@ -125,13 +138,14 @@ int main(int argc, char **argv) {
     uint64_t last_save_ms = now_ms;
     uint8_t  anim_frame = 0U;
 
-    /* Initial screen draw */
+    /* Initial screen draw and startup chime */
     pet_core_on_adxl_status(&pet, hal.adxl_ok);
     pet_ui_render(&canvas, &pet, anim_frame);
     (void)pet_hal_oled_flush(&hal, &canvas);
     pet.ui_dirty = false;
+    pet_hal_trigger_beep(&hal, BEEP_STARTUP, now_ms);
     if (cfg.sim_mode) {
-        printf("Atlas200 Pocket Buddy V2.0 (--sim mode)\n"
+        printf("Atlas200 Pocket Buddy V2.1 (--sim mode)\n"
                "Keys: 2=S2(Next) 3=S3(OK) p=Pet w=Shake k=Scare h=Humid e=SHTErr t=+5m q=Quit\n");
         print_sim_frame(&canvas, &hal, &pet);
     }
@@ -254,10 +268,11 @@ int main(int argc, char **argv) {
             pet.ui_dirty = false;
         }
 
-        /* 6. Periodic autosave (only when state changed) */
-        if (pet.dirty && now_ms - last_save_ms >= AUTOSAVE_MS) {
+        /* 6. Immediate save on reset or periodic autosave when dirty */
+        if (pet.force_save || (pet.dirty && now_ms - last_save_ms >= AUTOSAVE_MS)) {
             if (pet_storage_save(&pet, save_path) == 0) {
                 pet.dirty = false;
+                pet.force_save = false;
             }
             last_save_ms = now_ms;
         }

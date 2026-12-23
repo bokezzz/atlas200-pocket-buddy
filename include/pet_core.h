@@ -20,15 +20,19 @@ typedef enum {
     MENU_FEED = 0,
     MENU_PLAY = 1,
     MENU_REST = 2,
-    MENU_COUNT = 3
+    MENU_RESET = 3,
+    MENU_COUNT = 4
 } PetMenuItem;
 
 typedef enum {
     BEEP_NONE = 0,
+    BEEP_CLICK,
     BEEP_ALERT,
     BEEP_SICK,
     BEEP_SCARED,
-    BEEP_LEVELUP
+    BEEP_LEVELUP,
+    BEEP_RESET,
+    BEEP_STARTUP
 } BuzzerPattern;
 
 typedef enum {
@@ -67,8 +71,9 @@ typedef struct {
     bool     is_uncomfort;
     bool     is_happy;
 
-    /* Menu selection */
+    /* Menu selection & smooth slide animation */
     PetMenuItem selected_menu;
+    int16_t     menu_scroll_px;
 
     /* Sensor snapshot */
     bool     sht20_ok;
@@ -81,6 +86,7 @@ typedef struct {
     /* Timing & cooldowns (monotonic ms) */
     uint64_t last_tick_ms;
     uint64_t scared_until_ms;
+    uint64_t reset_confirm_until_ms;
     uint64_t last_btn_action_ms;
     uint64_t last_motion_action_ms;
     uint64_t last_sick_remind_ms;
@@ -92,10 +98,12 @@ typedef struct {
 
     /* Persistence & rendering dirty flags */
     bool     dirty;
+    bool     force_save;
     bool     ui_dirty;
 } PetState;
 
 void        pet_core_init(PetState *pet, uint64_t now_ms);
+void        pet_core_reset(PetState *pet, uint64_t now_ms, PetOutputCmd *out);
 void        pet_core_tick(PetState *pet, uint64_t now_ms, PetOutputCmd *out);
 void        pet_core_on_key_s2(PetState *pet, uint64_t now_ms, PetOutputCmd *out);
 void        pet_core_on_key_s3(PetState *pet, uint64_t now_ms, PetOutputCmd *out);

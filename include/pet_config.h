@@ -87,8 +87,8 @@
 #define PET_INIT_ENERGY       80.0f
 #define PET_INIT_AFFINITY     0.0f
 
-#define PET_LV2_AFFINITY      30.0f
-#define PET_LV3_AFFINITY      70.0f
+#define PET_LV2_AFFINITY      20.0f
+#define PET_LV3_AFFINITY      50.0f
 #define PET_LV1_DECAY_MULT    1.0f
 #define PET_LV2_DECAY_MULT    0.9f
 #define PET_LV3_DECAY_MULT    0.8f
@@ -124,32 +124,37 @@
 /* Interaction deltas */
 #define PET_FEED_SAT          20.0f
 #define PET_FEED_HAP          3.0f
-#define PET_FEED_AFF          1.0f
+#define PET_FEED_AFF          5.0f
 
 #define PET_PLAY_HAP          15.0f
 #define PET_PLAY_ENG          -10.0f
-#define PET_PLAY_AFF          2.0f
+#define PET_PLAY_AFF          8.0f
 
 #define PET_REST_ENG          20.0f
-#define PET_REST_AFF          1.0f
+#define PET_REST_AFF          4.0f
 
 #define PET_MOTION_PET_HAP    3.0f
-#define PET_MOTION_PET_AFF    2.0f
+#define PET_MOTION_PET_AFF    6.0f
 
 #define PET_MOTION_PLAY_HAP   5.0f
 #define PET_MOTION_PLAY_ENG   -3.0f
-#define PET_MOTION_PLAY_AFF   2.0f
+#define PET_MOTION_PLAY_AFF   8.0f
 
 #define PET_SCARE_HAP         -5.0f
 #define PET_SCARE_ENG         -4.0f
 
 /* Durations, cooldowns & reminders (ms) */
 #define SCARED_DURATION_MS    6000U
-#define BTN_COOLDOWN_MS       2000U
+#define BTN_COOLDOWN_MS       1000U
+#define RESET_CONFIRM_MS      4000U
 #define MOTION_COOLDOWN_MS    4000U
 #define SCARE_COOLDOWN_MS     5000U
 #define SICK_REMINDER_MS      25000U
 #define TOAST_DURATION_MS     2500U
+
+/* Flowing circular bottom menu animation (px) */
+#define MENU_ITEM_STRIDE_PX   38
+#define MENU_SLIDE_STEP_PX    10
 
 /* OLED framebuffer geometry */
 #define OLED_WIDTH            128U
@@ -157,11 +162,14 @@
 #define OLED_PAGES            8U
 #define OLED_CHUNK_BYTES      16U
 
-/* Passive buzzer frequencies (Hz) and durations (ms) */
-#define BUZZER_ALERT_HZ       2200U
-#define BUZZER_SICK_HZ        1800U
-#define BUZZER_SCARE_HZ       3000U
-#define BUZZER_LVL_LOW_HZ     523U  /* C5 */
-#define BUZZER_LVL_HIGH_HZ    784U  /* G5 */
+/* Passive buzzer frequencies (Hz) tuned for 5 mm SMD piezo sweet spot (2-3.5 kHz) */
+#define BUZZER_CLICK_HZ       2700U
+#define BUZZER_ALERT_HZ       2600U
+#define BUZZER_SICK_HZ        2400U
+#define BUZZER_SCARE_HZ       3200U
+#define BUZZER_LVL_N1_HZ      2093U /* C7 */
+#define BUZZER_LVL_N2_HZ      2637U /* E7 */
+#define BUZZER_LVL_N3_HZ      3136U /* G7 */
+#define BUZZER_RESET_HZ       2200U
 
 #endif /* PET_CONFIG_H */

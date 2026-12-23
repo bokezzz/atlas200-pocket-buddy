@@ -233,6 +233,53 @@ void pet_core_init(PetState *pet, uint64_t now_ms) {
     update_mood_machine(pet, now_ms, NULL);
 }
 
+void pet_core_reset(PetState *pet, uint64_t now_ms, PetOutputCmd *out) {
+    if (pet == NULL) {
+        return;
+    }
+    clear_output(out);
+
+    /* Preserve live sensor snapshot while resetting all gameplay state */
+    bool  sht20_ok       = pet->sht20_ok;
+    bool  adxl_ok        = pet->adxl_ok;
+    float temp_c         = pet->temp_c;
+    float hum_rh         = pet->hum_rh;
+    float comfort_index  = pet->comfort_index;
+    float env_decay_mult = pet->env_decay_mult;
+    bool  is_uncomfort   = pet->is_uncomfort;
+
+    memset(pet, 0, sizeof(*pet));
+
+    pet->satiety = PET_INIT_SATIETY;
+    pet->happiness = PET_INIT_HAPPINESS;
+    pet->energy = PET_INIT_ENERGY;
+    pet->affinity = PET_INIT_AFFINITY;
+    pet->level = compute_level(pet->affinity);
+    pet->selected_menu = MENU_FEED;
+    pet->menu_scroll_px = 0;
+
+    pet->sht20_ok = sht20_ok;
+    pet->adxl_ok = adxl_ok;
+    pet->temp_c = temp_c;
+    pet->hum_rh = hum_rh;
+    pet->comfort_index = comfort_index;
+    pet->env_decay_mult = env_decay_mult;
+    pet->is_uncomfort = is_uncomfort;
+
+    pet->last_tick_ms = now_ms;
+    set_toast(pet, "Reset Done! LV.1", now_ms);
+    pet->dirty = true;
+    pet->force_save = true;
+    pet->ui_dirty = true;
+
+    if (out != NULL) {
+        out->mute_now = true;
+        out->beep = BEEP_RESET;
+        out->led1_mode = LED_PULSE_ACTION;
+    }
+    update_mood_machine(pet, now_ms, out);
+}
+
 void pet_core_tick(PetState *pet, uint64_t now_ms, PetOutputCmd *out) {
     if (pet == NULL) {
         return;
@@ -241,6 +288,27 @@ void pet_core_tick(PetState *pet, uint64_t now_ms, PetOutputCmd *out) {
 
     if (pet->toast[0] != '\0' && now_ms >= pet->toast_until_ms) {
         pet->toast[0] = '\0';
+        pet->ui_dirty = true;
+    }
+
+    if (pet->reset_confirm_until_ms > 0U && now_ms >= pet->reset_confirm_until_ms) {
+        pet->reset_confirm_until_ms = 0U;
+    }
+
+    /* Advance smooth flowing slide offset for bottom menu */
+    if (pet->menu_scroll_px > 0) {
+        if (pet->menu_scroll_px > MENU_SLIDE_STEP_PX) {
+            pet->menu_scroll_px = (int16_t)(pet->menu_scroll_px - MENU_SLIDE_STEP_PX);
+        } else {
+            pet->menu_scroll_px = 0;
+        }
+        pet->ui_dirty = true;
+    } else if (pet->menu_scroll_px < 0) {
+        if (pet->menu_scroll_px < -MENU_SLIDE_STEP_PX) {
+            pet->menu_scroll_px = (int16_t)(pet->menu_scroll_px + MENU_SLIDE_STEP_PX);
+        } else {
+            pet->menu_scroll_px = 0;
+        }
         pet->ui_dirty = true;
     }
 
@@ -282,6 +350,8 @@ void pet_core_on_key_s2(PetState *pet, uint64_t now_ms, PetOutputCmd *out) {
     clear_output(out);
 
     pet->selected_menu = (PetMenuItem)(((int)pet->selected_menu + 1) % (int)MENU_COUNT);
+    pet->menu_scroll_px = MENU_ITEM_STRIDE_PX;
+    pet->reset_confirm_until_ms = 0U;
     pet->ui_dirty = true;
 
     /* Any key press silences active buzzer alert and postpones SICK reminder */
@@ -306,6 +376,22 @@ void pet_core_on_key_s3(PetState *pet, uint64_t now_ms, PetOutputCmd *out) {
         out->mute_now = true;
     }
 
+    /* Two-step Reset bypasses button cooldown once armed for immediate double-tap */
+    if (pet->selected_menu == MENU_RESET) {
+        if (pet->reset_confirm_until_ms > 0U && now_ms < pet->reset_confirm_until_ms) {
+            pet_core_reset(pet, now_ms, out);
+            return;
+        }
+        pet->reset_confirm_until_ms = now_ms + RESET_CONFIRM_MS;
+        set_toast(pet, "S3 again to RESET!", now_ms);
+        if (out != NULL) {
+            out->beep = BEEP_CLICK;
+            out->led4_mode = led4_for_mood(pet->mood);
+        }
+        pet->ui_dirty = true;
+        return;
+    }
+
     if (!cooldown_ready(pet->last_btn_action_ms, now_ms, BTN_COOLDOWN_MS)) {
         set_toast(pet, "Wait a moment...", now_ms);
         if (out != NULL) {
@@ -315,6 +401,7 @@ void pet_core_on_key_s3(PetState *pet, uint64_t now_ms, PetOutputCmd *out) {
     }
 
     pet->last_btn_action_ms = mark_ts(now_ms);
+    bool action_ok = false;
 
     switch (pet->selected_menu) {
         case MENU_FEED:
@@ -326,6 +413,7 @@ void pet_core_on_key_s3(PetState *pet, uint64_t now_ms, PetOutputCmd *out) {
             }
             add_affinity_with_levelup(pet, PET_FEED_AFF, now_ms, out);
             pet->dirty = true;
+            action_ok = true;
             break;
 
         case MENU_PLAY:
@@ -342,6 +430,7 @@ void pet_core_on_key_s3(PetState *pet, uint64_t now_ms, PetOutputCmd *out) {
                 }
                 add_affinity_with_levelup(pet, PET_PLAY_AFF, now_ms, out);
                 pet->dirty = true;
+                action_ok = true;
             }
             break;
 
@@ -358,6 +447,7 @@ void pet_core_on_key_s3(PetState *pet, uint64_t now_ms, PetOutputCmd *out) {
             }
             add_affinity_with_levelup(pet, PET_REST_AFF, now_ms, out);
             pet->dirty = true;
+            action_ok = true;
             break;
         }
 
@@ -367,6 +457,9 @@ void pet_core_on_key_s3(PetState *pet, uint64_t now_ms, PetOutputCmd *out) {
 
     pet->ui_dirty = true;
     update_mood_machine(pet, now_ms, out);
+    if (action_ok && out != NULL && out->beep == BEEP_NONE) {
+        out->beep = BEEP_CLICK;
+    }
 }
 
 void pet_core_on_motion(PetState *pet, MotionEvent ev, uint64_t now_ms, PetOutputCmd *out) {

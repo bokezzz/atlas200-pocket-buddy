@@ -141,24 +141,37 @@ static void test_pet_core_rules_and_hysteresis(void) {
     assert(pet.level == 1U);
     assert(pet.mood == MOOD_HAPPY);
 
-    /* S2 cycles menu Feed -> Play -> Rest -> Feed */
+    /* S2 cycles 4-item circular menu Feed -> Play -> Rest -> Reset -> Feed and triggers slide */
     assert(pet.selected_menu == MENU_FEED);
+    assert(pet.menu_scroll_px == 0);
     pet_core_on_key_s2(&pet, t, &out);
     assert(pet.selected_menu == MENU_PLAY);
+    assert(pet.menu_scroll_px == MENU_ITEM_STRIDE_PX);
     assert(out.mute_now);
-    pet_core_on_key_s2(&pet, t, &out);
+    /* Tick advances smooth slide offset down to 0 */
+    for (int i = 0; i < 6; i++) {
+        pet_core_tick(&pet, t + (uint64_t)(i + 1) * MAIN_LOOP_TICK_MS, &out);
+    }
+    assert(pet.menu_scroll_px == 0);
+
+    pet_core_on_key_s2(&pet, t + 200U, &out);
     assert(pet.selected_menu == MENU_REST);
-    pet_core_on_key_s2(&pet, t, &out);
+    pet_core_on_key_s2(&pet, t + 225U, &out);
+    assert(pet.selected_menu == MENU_RESET);
+    pet_core_on_key_s2(&pet, t + 250U, &out);
     assert(pet.selected_menu == MENU_FEED);
 
-    /* S3 Feed action increases SAT/HAP/AFF and respects cooldown */
+    /* S3 Feed action increases SAT/HAP/AFF, emits click beep, and respects 1 s cooldown */
     float sat_before = pet.satiety;
-    pet_core_on_key_s3(&pet, t, &out);
+    float aff_before = pet.affinity;
+    pet_core_on_key_s3(&pet, t + 300U, &out);
     assert(pet.satiety == sat_before + PET_FEED_SAT);
+    assert(pet.affinity == aff_before + PET_FEED_AFF);
     assert(out.led1_mode == LED_PULSE_ACTION);
+    assert(out.beep == BEEP_CLICK);
 
     float sat_after_first = pet.satiety;
-    pet_core_on_key_s3(&pet, t + 500U, &out); /* within 2 s cooldown */
+    pet_core_on_key_s3(&pet, t + 700U, &out); /* within 1 s cooldown */
     assert(pet.satiety == sat_after_first);
 
     /* Hunger couples happiness decay (2x) and halves REST gain */
@@ -239,27 +252,61 @@ static void test_pet_core_rules_and_hysteresis(void) {
     pet_core_tick(&pet, t + 130000U + SCARED_DURATION_MS + 100U, &out);
     assert(pet.mood == MOOD_SICK);
 
-    /* Level-up LV.1 -> LV.2 -> LV.3 and decay resistance */
+    /* Faster leveling: 3 Play actions (+8 affinity each => 24) reach LV.2 (threshold 20) */
     pet_core_init(&pet, t);
-    pet.affinity = 29.0f;
-    pet_core_tick(&pet, t + 100U, &out);
-    assert(pet.level == 1U);
-    pet_core_on_motion(&pet, MOTION_PET, t + 5000U, &out); /* +2 affinity => 31 */
+    pet.selected_menu = MENU_PLAY;
+    pet_core_on_key_s3(&pet, t + 2000U, &out); /* AFF=8  */
+    assert(pet.level == 1U && out.beep == BEEP_CLICK);
+    pet_core_on_key_s3(&pet, t + 4000U, &out); /* AFF=16 */
+    assert(pet.level == 1U && out.beep == BEEP_CLICK);
+    pet_core_on_key_s3(&pet, t + 6000U, &out); /* AFF=24 => LV.2! */
     assert(pet.level == 2U);
     assert(out.beep == BEEP_LEVELUP);
     assert(out.led1_mode == LED_PULSE_LEVELUP);
 
-    pet.affinity = 69.0f;
-    pet_core_tick(&pet, t + 5100U, &out);
-    pet_core_on_motion(&pet, MOTION_PET, t + 15000U, &out); /* +2 affinity => 71 */
+    pet.affinity = 45.0f;
+    pet_core_tick(&pet, t + 6100U, &out);
+    pet_core_on_motion(&pet, MOTION_PET, t + 15000U, &out); /* +6 => 51 => LV.3! */
     assert(pet.level == 3U);
     assert(out.beep == BEEP_LEVELUP);
+
+    /* Two-step Reset confirmation: first S3 arms, S2 cancels; double S3 resets cleanly */
+    pet.satiety = 10.0f;
+    pet.energy = 10.0f;
+    pet.happiness = 10.0f;
+    pet.sht20_ok = true;
+    pet.temp_c = 47.0f;
+    pet_core_tick(&pet, t + 15100U, &out);
+    assert(pet.is_sick);
+
+    pet.selected_menu = MENU_RESET;
+    pet_core_on_key_s3(&pet, t + 15200U, &out);
+    assert(pet.reset_confirm_until_ms > t + 15200U);
+    assert(out.beep == BEEP_CLICK);
+    assert(pet.level == 3U); /* Not reset yet */
+
+    pet_core_on_key_s2(&pet, t + 15300U, &out);
+    assert(pet.reset_confirm_until_ms == 0U); /* Moving away cancels Reset */
+
+    pet.selected_menu = MENU_RESET;
+    pet_core_on_key_s3(&pet, t + 15400U, &out); /* Arm */
+    pet_core_on_key_s3(&pet, t + 15500U, &out); /* Confirm immediately (bypasses cooldown) */
+    assert(pet.level == 1U);
+    assert(fabsf(pet.satiety - PET_INIT_SATIETY) < 0.01f);
+    assert(fabsf(pet.happiness - PET_INIT_HAPPINESS) < 0.01f);
+    assert(fabsf(pet.energy - PET_INIT_ENERGY) < 0.01f);
+    assert(fabsf(pet.affinity - PET_INIT_AFFINITY) < 0.01f);
+    assert(!pet.is_sick && !pet.is_sleepy && !pet.is_hungry && !pet.is_scared);
+    assert(pet.selected_menu == MENU_FEED);
+    assert(pet.force_save);
+    assert(pet.sht20_ok && fabsf(pet.temp_c - 47.0f) < 0.01f);
+    assert(out.beep == BEEP_RESET);
 
     /* Compare LV.3 decay vs LV.1 decay over 10 minutes */
     PetState lv1, lv3;
     pet_core_init(&lv1, t);
     pet_core_init(&lv3, t);
-    lv3.affinity = 80.0f;
+    lv3.affinity = 60.0f;
     pet_core_tick(&lv3, t + 100U, &out);
     assert(lv3.level == 3U);
     pet_core_tick(&lv1, t + 600000U, &out);
@@ -290,7 +337,7 @@ static void test_storage_roundtrip_and_corrupt(void) {
     saved.satiety = 42.5f;
     saved.happiness = 66.25f;
     saved.energy = 19.0f;
-    saved.affinity = 75.5f;
+    saved.affinity = 55.5f;
     assert(pet_storage_save(&saved, path) == 0);
 
     PetState loaded;
@@ -298,7 +345,7 @@ static void test_storage_roundtrip_and_corrupt(void) {
     assert(fabsf(loaded.satiety - 42.5f) < 0.05f);
     assert(fabsf(loaded.happiness - 66.25f) < 0.05f);
     assert(fabsf(loaded.energy - 19.0f) < 0.05f);
-    assert(fabsf(loaded.affinity - 75.5f) < 0.05f);
+    assert(fabsf(loaded.affinity - 55.5f) < 0.05f);
     assert(loaded.level == 3U);
     assert(loaded.mood == MOOD_SLEEPY);
 
@@ -356,48 +403,34 @@ static void test_oled_ui_render(void) {
         assert(canvas.dirty_pages != 0U);
     }
 
-    /* Print 3 representative screens for visual review */
+    /* Preview 1: Centered on Feed (LV.3 HAPPY) */
     pet_core_init(&pet, 1000U);
     pet.sht20_ok = true;
-    pet.temp_c = 48.0f;
-    pet.hum_rh = 33.0f;
-    pet.comfort_index = 97.0f;
-    pet.affinity = 78.0f;
-    pet.selected_menu = MENU_PLAY;
+    pet.temp_c = 18.0f;
+    pet.hum_rh = 58.0f;
+    pet.comfort_index = 100.0f;
+    pet.affinity = 58.0f;
+    pet.selected_menu = MENU_FEED;
+    pet.menu_scroll_px = 0;
     pet_core_tick(&pet, 1100U, &out);
     pet_ui_render(&canvas, &pet, 0U);
-    printf("\n--- OLED Preview 1: LV.3 HAPPY (Play selected) ---\n");
+    printf("\n--- OLED Preview 1: LV.3 HAPPY (Carousel centered on Feed) ---\n");
     pet_ui_dump_ascii(&canvas, stdout);
 
-    pet.sht20_ok = true;
-    pet.temp_c = 49.0f;
-    pet.hum_rh = 72.0f;
-    pet.comfort_index = 28.0f;
-    pet.satiety = 12.0f;
-    pet.energy = 10.0f;
-    pet.happiness = 20.0f;
-    pet.level = 2U;
-    pet.affinity = 45.0f;
-    pet.selected_menu = MENU_FEED;
-    pet_core_tick(&pet, 1200U, &out);
+    /* Preview 2: Mid-slide animation toward Play (menu_scroll_px = 18) */
+    pet.selected_menu = MENU_PLAY;
+    pet.menu_scroll_px = 18;
     pet_ui_render(&canvas, &pet, 0U);
-    printf("\n--- OLED Preview 2: LV.2 SICK Alert ---\n");
+    printf("\n--- OLED Preview 2: Mid-slide (scroll_px=18 toward Play) ---\n");
     pet_ui_dump_ascii(&canvas, stdout);
 
-    pet.sht20_ok = false;
-    pet.is_sick = false;
-    pet.is_sleepy = false;
-    pet.is_hungry = false;
-    pet.is_uncomfort = false;
-    pet.satiety = 65.0f;
-    pet.energy = 70.0f;
-    pet.happiness = 55.0f;
-    pet.level = 1U;
-    pet.affinity = 12.0f;
-    pet.toast[0] = '\0';
-    pet_core_tick(&pet, 1300U, &out);
-    pet_ui_render(&canvas, &pet, 3U);
-    printf("\n--- OLED Preview 3: LV.1 NORMAL (SHT20 ERR, Blink Frame) ---\n");
+    /* Preview 3: Centered on Reset with confirmation toast */
+    pet.selected_menu = MENU_RESET;
+    pet.menu_scroll_px = 0;
+    snprintf(pet.toast, sizeof(pet.toast), "S3 again to RESET!");
+    pet.toast_until_ms = 5000U;
+    pet_ui_render(&canvas, &pet, 1U);
+    printf("\n--- OLED Preview 3: Carousel centered on Reset (confirm toast) ---\n");
     pet_ui_dump_ascii(&canvas, stdout);
 
     printf("[PASS] test_oled_ui_render\n");

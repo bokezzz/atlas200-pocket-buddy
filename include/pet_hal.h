@@ -2,6 +2,7 @@
 #define PET_HAL_H
 
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
 
@@ -60,7 +61,7 @@ typedef struct {
     bool            shutdown;
     bool            has_pending;
     BuzzerPattern   pending;
-    volatile int    cancel_flag;
+    atomic_int      cancel_flag;
 } BuzzerState;
 
 typedef enum {
@@ -106,6 +107,8 @@ void pet_hal_poll_keys(PetHal *hal, KeyEvent *ev);
 void pet_hal_poll_sim_stdin(PetHal *hal, SimInput *in);
 
 void pet_hal_apply_output(PetHal *hal, const PetOutputCmd *cmd, uint64_t now_ms);
+void pet_hal_trigger_beep(PetHal *hal, BuzzerPattern pat, uint64_t now_ms);
+void pet_hal_test_buzzer(PetHal *hal);
 void pet_hal_update_leds(PetHal *hal, uint64_t now_ms);
 
 bool pet_hal_read_adxl(PetHal *hal, float *ax_deg, float *ay_deg, float *mag_g);

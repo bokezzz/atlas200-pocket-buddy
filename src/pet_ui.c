@@ -441,6 +441,37 @@ static void fb_draw_text(uint8_t buf[OLED_PAGES][OLED_WIDTH],
     }
 }
 
+static void fb_draw_text_carousel(uint8_t buf[OLED_PAGES][OLED_WIDTH],
+                                  int x, int y, const char *str,
+                                  int clip_x0, int clip_x1,
+                                  int inv_x0, int inv_x1) {
+    if (str == NULL) {
+        return;
+    }
+    int cx = x;
+    for (size_t i = 0; str[i] != '\0'; i++) {
+        char c = str[i];
+        if (c < 0x20 || c > 0x7E) {
+            c = '?';
+        }
+        const uint8_t *glyph = FONT_5X7[(unsigned char)c - 0x20];
+        for (int col = 0; col < 5; col++) {
+            int px = cx + col;
+            if (px < clip_x0 || px > clip_x1) {
+                continue;
+            }
+            bool fg_on = (px < inv_x0 || px > inv_x1);
+            uint8_t bits = glyph[col];
+            for (int row = 0; row < 7; row++) {
+                if (((bits >> row) & 1U) != 0U) {
+                    fb_set_pixel(buf, px, y + row, fg_on);
+                }
+            }
+        }
+        cx += 6;
+    }
+}
+
 static const char *const *sprite_for_mood(PetMood mood) {
     switch (mood) {
         case MOOD_HAPPY:     return SPRITE_HAPPY;
@@ -603,22 +634,30 @@ void pet_ui_render(OledCanvas *canvas, const PetState *pet, uint8_t anim_frame) 
         fb_draw_text(next_buf, 1, 46, info, true);
     }
 
-    /* Bottom 3-slot menu y=55..63 */
-    static const char *const labels[MENU_COUNT] = {"Feed", "Play", "Rest"};
-    static const int slot_x[MENU_COUNT] = {1, 44, 87};
-    static const int slot_w[MENU_COUNT] = {41, 41, 40};
+    /* Bottom flowing circular carousel menu y=55..63 */
+    static const char *const labels[MENU_COUNT] = {"Feed", "Play", "Rest", "Reset"};
+    static const int box_x0 = 44;
+    static const int box_x1 = 83; /* width = 40 px */
+    static const int clip_x0 = 8;
+    static const int clip_x1 = 119;
 
-    for (int i = 0; i < (int)MENU_COUNT; i++) {
-        bool selected = ((int)pet->selected_menu == i);
-        int text_x = slot_x[i] + (slot_w[i] - 23) / 2;
-        if (selected) {
-            fb_fill_rect(next_buf, slot_x[i], 55, slot_w[i], 9, true);
-            fb_draw_text(next_buf, text_x, 56, labels[i], false);
-        } else {
-            fb_draw_rect(next_buf, slot_x[i], 55, slot_w[i], 9, false);
-            fb_draw_text(next_buf, text_x, 56, labels[i], true);
-        }
+    fb_fill_rect(next_buf, box_x0, 55, (box_x1 - box_x0) + 1, 9, true);
+
+    for (int offset = -1; offset <= 2; offset++) {
+        int idx = ((int)pet->selected_menu + offset + (int)MENU_COUNT) % (int)MENU_COUNT;
+        const char *lbl = labels[idx];
+        int text_w = (int)strlen(lbl) * 6 - 1;
+        int center_x = 64 + offset * MENU_ITEM_STRIDE_PX + (int)pet->menu_scroll_px;
+        int text_x = center_x - text_w / 2;
+        fb_draw_text_carousel(next_buf, text_x, 56, lbl,
+                              clip_x0, clip_x1, box_x0, box_x1);
     }
+
+    /* Clear edge margins and draw circular scroll indicator arrows */
+    fb_fill_rect(next_buf, 0, 55, 8, 9, false);
+    fb_fill_rect(next_buf, 120, 55, 8, 9, false);
+    fb_draw_char(next_buf, 1, 56, '<', true);
+    fb_draw_char(next_buf, 122, 56, '>', true);
 
     /* Track changed pages so OLED flush sends only dirty pages over I2C2 */
     for (uint8_t p = 0; p < OLED_PAGES; p++) {

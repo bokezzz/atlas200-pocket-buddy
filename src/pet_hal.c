@@ -45,12 +45,12 @@ void pet_sleep_ms(uint32_t ms) {
     }
 }
 
-static void sleep_ns(long ns) {
-    struct timespec req;
-    req.tv_sec = ns / 1000000000L;
-    req.tv_nsec = ns % 1000000000L;
-    while (nanosleep(&req, &req) == -1 && errno == EINTR) {
+static uint64_t monotonic_ns(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+        return 0U;
     }
+    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
 }
 
 static int write_str_file(const char *path, const char *val) {
@@ -130,20 +130,30 @@ static void buzzer_play_tone(BuzzerState *buz, uint32_t freq_hz, uint32_t dur_ms
         return;
     }
 
-    long half_ns = (long)(500000000UL / freq_hz);
-    uint64_t end_ms = pet_monotonic_ms() + dur_ms;
+    uint64_t half_ns = 500000000ULL / (uint64_t)freq_hz;
+    uint64_t now_ns = monotonic_ns();
+    uint64_t end_ns = now_ns + (uint64_t)dur_ms * 1000000ULL;
+    uint64_t next_edge_ns = now_ns + half_ns;
+    bool high = false;
 
-    while (pet_monotonic_ms() < end_ms) {
-        if (buz->cancel_flag) {
-            break;
+    while (now_ns < end_ns && !atomic_load(&buz->cancel_flag)) {
+        high = !high;
+        char bit = high ? '1' : '0';
+        (void)lseek(buz->fd, 0, SEEK_SET);
+        (void)write(buz->fd, &bit, 1);
+
+        do {
+            now_ns = monotonic_ns();
+            if (atomic_load(&buz->cancel_flag)) {
+                break;
+            }
+        } while (now_ns < next_edge_ns);
+
+        if (now_ns >= next_edge_ns + half_ns) {
+            next_edge_ns = now_ns + half_ns;
+        } else {
+            next_edge_ns += half_ns;
         }
-        gpio_set_value(buz->fd, true);
-        sleep_ns(half_ns);
-        if (buz->cancel_flag) {
-            break;
-        }
-        gpio_set_value(buz->fd, false);
-        sleep_ns(half_ns);
     }
     /* Passive buzzer coil must always rest LOW */
     gpio_set_value(buz->fd, false);
@@ -151,8 +161,8 @@ static void buzzer_play_tone(BuzzerState *buz, uint32_t freq_hz, uint32_t dur_ms
 
 static void buzzer_gap_ms(BuzzerState *buz, uint32_t gap_ms) {
     uint64_t end_ms = pet_monotonic_ms() + gap_ms;
-    while (pet_monotonic_ms() < end_ms && !buz->cancel_flag) {
-        pet_sleep_ms(10U);
+    while (pet_monotonic_ms() < end_ms && !atomic_load(&buz->cancel_flag)) {
+        pet_sleep_ms(5U);
     }
 }
 
@@ -170,37 +180,64 @@ static void *buzzer_worker(void *arg) {
         }
         BuzzerPattern pat = buz->pending;
         buz->has_pending = false;
-        buz->cancel_flag = 0;
+        atomic_store(&buz->cancel_flag, 0);
         pthread_mutex_unlock(&buz->lock);
 
         switch (pat) {
+            case BEEP_STARTUP:
+                buzzer_play_tone(buz, BUZZER_SICK_HZ, 100U);
+                if (!atomic_load(&buz->cancel_flag)) {
+                    buzzer_gap_ms(buz, 40U);
+                }
+                if (!atomic_load(&buz->cancel_flag)) {
+                    buzzer_play_tone(buz, BUZZER_LVL_N3_HZ, 140U);
+                }
+                break;
+            case BEEP_CLICK:
+                buzzer_play_tone(buz, BUZZER_CLICK_HZ, 45U);
+                break;
             case BEEP_ALERT:
-                buzzer_play_tone(buz, BUZZER_ALERT_HZ, 100U);
+                buzzer_play_tone(buz, BUZZER_ALERT_HZ, 200U);
                 break;
             case BEEP_SICK:
-                for (int i = 0; i < 3 && !buz->cancel_flag; i++) {
-                    buzzer_play_tone(buz, BUZZER_SICK_HZ, 90U);
+                for (int i = 0; i < 3 && !atomic_load(&buz->cancel_flag); i++) {
+                    buzzer_play_tone(buz, BUZZER_SICK_HZ, 180U);
                     if (i < 2) {
-                        buzzer_gap_ms(buz, 70U);
+                        buzzer_gap_ms(buz, 80U);
                     }
                 }
                 break;
             case BEEP_SCARED:
-                buzzer_play_tone(buz, BUZZER_SCARE_HZ, 60U);
-                if (!buz->cancel_flag) {
-                    buzzer_gap_ms(buz, 50U);
+                buzzer_play_tone(buz, BUZZER_SCARE_HZ, 120U);
+                if (!atomic_load(&buz->cancel_flag)) {
+                    buzzer_gap_ms(buz, 60U);
                 }
-                if (!buz->cancel_flag) {
-                    buzzer_play_tone(buz, BUZZER_SCARE_HZ, 60U);
+                if (!atomic_load(&buz->cancel_flag)) {
+                    buzzer_play_tone(buz, BUZZER_SCARE_HZ, 120U);
                 }
                 break;
             case BEEP_LEVELUP:
-                buzzer_play_tone(buz, BUZZER_LVL_LOW_HZ, 120U);
-                if (!buz->cancel_flag) {
+                buzzer_play_tone(buz, BUZZER_LVL_N1_HZ, 130U);
+                if (!atomic_load(&buz->cancel_flag)) {
+                    buzzer_gap_ms(buz, 35U);
+                }
+                if (!atomic_load(&buz->cancel_flag)) {
+                    buzzer_play_tone(buz, BUZZER_LVL_N2_HZ, 130U);
+                }
+                if (!atomic_load(&buz->cancel_flag)) {
+                    buzzer_gap_ms(buz, 35U);
+                }
+                if (!atomic_load(&buz->cancel_flag)) {
+                    buzzer_play_tone(buz, BUZZER_LVL_N3_HZ, 240U);
+                }
+                break;
+            case BEEP_RESET:
+                buzzer_play_tone(buz, 2800U, 110U);
+                if (!atomic_load(&buz->cancel_flag)) {
                     buzzer_gap_ms(buz, 40U);
                 }
-                if (!buz->cancel_flag) {
-                    buzzer_play_tone(buz, BUZZER_LVL_HIGH_HZ, 180U);
+                if (!atomic_load(&buz->cancel_flag)) {
+                    buzzer_play_tone(buz, BUZZER_RESET_HZ, 160U);
                 }
                 break;
             case BEEP_NONE:
@@ -231,7 +268,7 @@ static void buzzer_trigger(PetHal *hal, BuzzerPattern pat, uint64_t now_ms) {
         return;
     }
     pthread_mutex_lock(&buz->lock);
-    buz->cancel_flag = 1;
+    atomic_store(&buz->cancel_flag, 1);
     buz->pending = pat;
     buz->has_pending = true;
     pthread_cond_signal(&buz->cond);
@@ -249,10 +286,44 @@ static void buzzer_mute(PetHal *hal) {
         return;
     }
     pthread_mutex_lock(&buz->lock);
-    buz->cancel_flag = 1;
+    atomic_store(&buz->cancel_flag, 1);
     buz->has_pending = false;
     pthread_mutex_unlock(&buz->lock);
     gpio_set_value(buz->fd, false);
+}
+
+void pet_hal_trigger_beep(PetHal *hal, BuzzerPattern pat, uint64_t now_ms) {
+    if (hal == NULL) {
+        return;
+    }
+    buzzer_trigger(hal, pat, now_ms);
+}
+
+void pet_hal_test_buzzer(PetHal *hal) {
+    static const uint32_t freqs[] = {1500U, 2000U, 2400U, 2700U, 3200U, 4000U};
+    if (hal == NULL) {
+        return;
+    }
+    if (hal->sim_mode) {
+        for (size_t i = 0; i < sizeof(freqs) / sizeof(freqs[0]); i++) {
+            printf("[BUZZER TEST] (sim) %u Hz for 350 ms\n", freqs[i]);
+        }
+        return;
+    }
+    if (hal->buzzer.fd < 0) {
+        fprintf(stderr, "[BUZZER TEST] gpio%d unavailable (run as root and check J3 DIP switch ON)\n",
+                GPIO_BUZZER);
+        return;
+    }
+    atomic_store(&hal->buzzer.cancel_flag, 0);
+    for (size_t i = 0; i < sizeof(freqs) / sizeof(freqs[0]); i++) {
+        printf("[BUZZER TEST] %u Hz (gpio%d, 350 ms)...\n", freqs[i], GPIO_BUZZER);
+        fflush(stdout);
+        buzzer_play_tone(&hal->buzzer, freqs[i], 350U);
+        pet_sleep_ms(150U);
+    }
+    gpio_set_value(hal->buzzer.fd, false);
+    printf("[BUZZER TEST] Done.\n");
 }
 
 /* ---- I2C helpers (OLED SSD1306 + SHT20) ---- */
@@ -433,7 +504,13 @@ int pet_hal_init(PetHal *hal, const HalConfig *cfg) {
     hal->key_s3.fd = gpio_export_and_open(GPIO_KEY_S3, false, 0);
     hal->led1.fd = gpio_export_and_open(GPIO_LED1, true, 0);
     hal->led4.fd = gpio_export_and_open(GPIO_LED4, true, 0);
+    fprintf(stderr, "[HAL] GPIO S2(%d)=%s S3(%d)=%s LED1(%d)=%s LED4(%d)=%s\n",
+            GPIO_KEY_S2, hal->key_s2.fd >= 0 ? "OK" : "ERR",
+            GPIO_KEY_S3, hal->key_s3.fd >= 0 ? "OK" : "ERR",
+            GPIO_LED1, hal->led1.fd >= 0 ? "OK" : "ERR",
+            GPIO_LED4, hal->led4.fd >= 0 ? "OK" : "ERR");
 
+    atomic_init(&hal->buzzer.cancel_flag, 0);
     if (cfg->buzzer_enabled) {
         hal->buzzer.fd = gpio_export_and_open(GPIO_BUZZER, true, 0);
         if (hal->buzzer.fd >= 0) {
@@ -450,6 +527,10 @@ int pet_hal_init(PetHal *hal, const HalConfig *cfg) {
                 hal->buzzer.fd = -1;
             }
         }
+        fprintf(stderr, "[HAL] BUZZER(%d)=%s\n",
+                GPIO_BUZZER, hal->buzzer.available ? "OK" : "ERR");
+    } else {
+        fprintf(stderr, "[HAL] BUZZER(%d)=DISABLED\n", GPIO_BUZZER);
     }
 
     /* I2C2 bus (with fallback to /dev/i2c-1) */
@@ -509,7 +590,7 @@ void pet_hal_deinit(PetHal *hal) {
         /* Stop buzzer worker and force GPIO LOW */
         if (hal->buzzer.thread_started) {
             pthread_mutex_lock(&hal->buzzer.lock);
-            hal->buzzer.cancel_flag = 1;
+            atomic_store(&hal->buzzer.cancel_flag, 1);
             hal->buzzer.shutdown = true;
             pthread_cond_signal(&hal->buzzer.cond);
             pthread_mutex_unlock(&hal->buzzer.lock);
