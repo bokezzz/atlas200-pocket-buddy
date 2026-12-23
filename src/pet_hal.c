@@ -123,6 +123,88 @@ static bool gpio_read_low(int fd) {
     return ch == '0';
 }
 
+/* ---- Software PWM breathing LED worker (100 Hz carrier) ---- */
+
+static void sleep_us(uint32_t us) {
+    if (us == 0U) {
+        return;
+    }
+    struct timespec req;
+    req.tv_sec = (time_t)(us / 1000000U);
+    req.tv_nsec = (long)(us % 1000000U) * 1000L;
+    while (nanosleep(&req, &req) == -1 && errno == EINTR) {
+    }
+}
+
+static void *led_pwm_worker(void *arg) {
+    PetHal *hal = (PetHal *)arg;
+    const uint32_t period = LED_PWM_PERIOD_US; /* 10000 us = 100 Hz */
+
+    while (!atomic_load(&hal->pwm_shutdown)) {
+        int d1 = atomic_load(&hal->led1.pwm_duty);
+        int d4 = atomic_load(&hal->led4.pwm_duty);
+        if (d1 < 0) d1 = 0;
+        if (d1 > 100) d1 = 100;
+        if (d4 < 0) d4 = 0;
+        if (d4 > 100) d4 = 100;
+
+        uint32_t on1 = (hal->led1.fd >= 0) ? ((uint32_t)d1 * period / 100U) : 0U;
+        uint32_t on4 = (hal->led4.fd >= 0) ? ((uint32_t)d4 * period / 100U) : 0U;
+
+        if (hal->led1.fd >= 0) {
+            gpio_set_value(hal->led1.fd, on1 > 0U);
+        }
+        if (hal->led4.fd >= 0) {
+            gpio_set_value(hal->led4.fd, on4 > 0U);
+        }
+
+        /* Fast path when both LEDs are fully OFF or fully ON */
+        if ((on1 == 0U || on1 >= period) && (on4 == 0U || on4 >= period)) {
+            sleep_us(period);
+            continue;
+        }
+
+        uint32_t elapsed = 0U;
+        if (on1 > 0U && on1 < period && on4 > 0U && on4 < period) {
+            if (on1 <= on4) {
+                sleep_us(on1);
+                gpio_set_value(hal->led1.fd, false);
+                elapsed = on1;
+                if (on4 > elapsed) {
+                    sleep_us(on4 - elapsed);
+                    elapsed = on4;
+                }
+                gpio_set_value(hal->led4.fd, false);
+            } else {
+                sleep_us(on4);
+                gpio_set_value(hal->led4.fd, false);
+                elapsed = on4;
+                if (on1 > elapsed) {
+                    sleep_us(on1 - elapsed);
+                    elapsed = on1;
+                }
+                gpio_set_value(hal->led1.fd, false);
+            }
+        } else if (on1 > 0U && on1 < period) {
+            sleep_us(on1);
+            gpio_set_value(hal->led1.fd, false);
+            elapsed = on1;
+        } else if (on4 > 0U && on4 < period) {
+            sleep_us(on4);
+            gpio_set_value(hal->led4.fd, false);
+            elapsed = on4;
+        }
+
+        if (period > elapsed) {
+            sleep_us(period - elapsed);
+        }
+    }
+
+    gpio_set_value(hal->led1.fd, false);
+    gpio_set_value(hal->led4.fd, false);
+    return NULL;
+}
+
 /* ---- Passive Buzzer background tone worker ---- */
 
 static void buzzer_play_tone(BuzzerState *buz, uint32_t freq_hz, uint32_t dur_ms) {
@@ -504,11 +586,20 @@ int pet_hal_init(PetHal *hal, const HalConfig *cfg) {
     hal->key_s3.fd = gpio_export_and_open(GPIO_KEY_S3, false, 0);
     hal->led1.fd = gpio_export_and_open(GPIO_LED1, true, 0);
     hal->led4.fd = gpio_export_and_open(GPIO_LED4, true, 0);
-    fprintf(stderr, "[HAL] GPIO S2(%d)=%s S3(%d)=%s LED1(%d)=%s LED4(%d)=%s\n",
+    atomic_init(&hal->led1.pwm_duty, 0);
+    atomic_init(&hal->led4.pwm_duty, 0);
+    atomic_init(&hal->pwm_shutdown, 0);
+    if (hal->led1.fd >= 0 || hal->led4.fd >= 0) {
+        if (pthread_create(&hal->pwm_thread, NULL, led_pwm_worker, hal) == 0) {
+            hal->pwm_thread_started = true;
+        }
+    }
+    fprintf(stderr, "[HAL] GPIO S2(%d)=%s S3(%d)=%s LED1(%d)=%s LED4(%d)=%s PWM=%s\n",
             GPIO_KEY_S2, hal->key_s2.fd >= 0 ? "OK" : "ERR",
             GPIO_KEY_S3, hal->key_s3.fd >= 0 ? "OK" : "ERR",
             GPIO_LED1, hal->led1.fd >= 0 ? "OK" : "ERR",
-            GPIO_LED4, hal->led4.fd >= 0 ? "OK" : "ERR");
+            GPIO_LED4, hal->led4.fd >= 0 ? "OK" : "ERR",
+            hal->pwm_thread_started ? "100Hz" : "OFF");
 
     atomic_init(&hal->buzzer.cancel_flag, 0);
     if (cfg->buzzer_enabled) {
@@ -587,6 +678,13 @@ void pet_hal_deinit(PetHal *hal) {
     }
 
     if (!hal->sim_mode) {
+        /* Stop PWM worker before closing LED fds */
+        if (hal->pwm_thread_started) {
+            atomic_store(&hal->pwm_shutdown, 1);
+            pthread_join(hal->pwm_thread, NULL);
+            hal->pwm_thread_started = false;
+        }
+
         /* Stop buzzer worker and force GPIO LOW */
         if (hal->buzzer.thread_started) {
             pthread_mutex_lock(&hal->buzzer.lock);
@@ -705,6 +803,47 @@ void pet_hal_poll_sim_stdin(PetHal *hal, SimInput *in) {
     }
 }
 
+static uint8_t breathe_curve_duty(uint64_t now_ms,
+                                  uint32_t period_ms,
+                                  uint8_t min_duty,
+                                  uint8_t max_duty) {
+    if (period_ms == 0U || max_duty <= min_duty) {
+        return min_duty;
+    }
+    const float two_pi = 6.2831853f;
+    float phase = (float)(now_ms % period_ms) / (float)period_ms;
+    float wave = 0.5f * (1.0f - cosf(two_pi * phase)); /* smooth 0 -> 1 -> 0 */
+    float gamma = wave * wave;                         /* quadratic gamma for human eye */
+    int val = (int)((float)min_duty + gamma * (float)(max_duty - min_duty) + 0.5f);
+    if (val < 0) val = 0;
+    if (val > 100) val = 100;
+    return (uint8_t)val;
+}
+
+uint8_t pet_hal_calc_pwm_duty(LedMode mode, uint64_t now_ms) {
+    switch (mode) {
+        case LED_SOLID:
+            return 100U;
+        case LED_BLINK_SLOW:
+            return ((now_ms / 500U) % 2U == 0U) ? 100U : 0U;
+        case LED_BLINK_FAST:
+            return ((now_ms / 150U) % 2U == 0U) ? 100U : 0U;
+        case LED_BREATHE_SLEEP:
+            return breathe_curve_duty(now_ms, LED_BREATHE_SLEEP_MS, 3U, 80U);
+        case LED_BREATHE_CALM:
+            return breathe_curve_duty(now_ms, LED_BREATHE_CALM_MS, 5U, 65U);
+        case LED_BREATHE_HAPPY:
+            return breathe_curve_duty(now_ms, LED_BREATHE_HAPPY_MS, 8U, 100U);
+        case LED_BREATHE_WARN:
+            return breathe_curve_duty(now_ms, LED_BREATHE_WARN_MS, 0U, 95U);
+        case LED_BREATHE_URGENT:
+            return breathe_curve_duty(now_ms, LED_BREATHE_URGENT_MS, 0U, 100U);
+        case LED_OFF:
+        default:
+            return 0U;
+    }
+}
+
 void pet_hal_apply_output(PetHal *hal, const PetOutputCmd *cmd, uint64_t now_ms) {
     if (hal == NULL || cmd == NULL) {
         return;
@@ -723,12 +862,15 @@ void pet_hal_apply_output(PetHal *hal, const PetOutputCmd *cmd, uint64_t now_ms)
         hal->led1.mode = LED_PULSE_ACTION;
         hal->led1.pulse_until_ms = now_ms + 300U;
         hal->led1.last_toggle_ms = now_ms;
-        hal->led1.physical_on = true;
     } else if (cmd->led1_mode == LED_PULSE_LEVELUP) {
         hal->led1.mode = LED_PULSE_LEVELUP;
         hal->led1.pulse_until_ms = now_ms + 900U;
         hal->led1.last_toggle_ms = now_ms;
-        hal->led1.physical_on = true;
+    } else {
+        hal->led1.base_mode = cmd->led1_mode;
+        if (hal->led1.mode != LED_PULSE_ACTION && hal->led1.mode != LED_PULSE_LEVELUP) {
+            hal->led1.mode = cmd->led1_mode;
+        }
     }
 }
 
@@ -737,48 +879,44 @@ void pet_hal_update_leds(PetHal *hal, uint64_t now_ms) {
         return;
     }
 
-    /* LED1: interaction & level-up pulse feedback */
-    bool led1_on = false;
+    /* LED1: transient action/level-up pulse overlay on top of smooth mood breathing */
+    uint8_t duty1 = 0U;
     if (hal->led1.mode == LED_PULSE_ACTION) {
         if (now_ms < hal->led1.pulse_until_ms) {
-            led1_on = ((now_ms - hal->led1.last_toggle_ms) / 100U) % 2U == 0U;
+            duty1 = (((now_ms - hal->led1.last_toggle_ms) / 100U) % 2U == 0U) ? 100U : 0U;
         } else {
-            hal->led1.mode = LED_OFF;
+            hal->led1.mode = hal->led1.base_mode;
+            duty1 = pet_hal_calc_pwm_duty(hal->led1.mode, now_ms);
         }
     } else if (hal->led1.mode == LED_PULSE_LEVELUP) {
         if (now_ms < hal->led1.pulse_until_ms) {
-            led1_on = ((now_ms - hal->led1.last_toggle_ms) / 150U) % 2U == 0U;
+            duty1 = (((now_ms - hal->led1.last_toggle_ms) / 150U) % 2U == 0U) ? 100U : 0U;
         } else {
-            hal->led1.mode = LED_OFF;
+            hal->led1.mode = hal->led1.base_mode;
+            duty1 = pet_hal_calc_pwm_duty(hal->led1.mode, now_ms);
         }
     } else {
-        led1_on = (hal->led1.mode == LED_SOLID);
-    }
-    hal->led1.physical_on = led1_on;
-    if (!hal->sim_mode) {
-        gpio_set_value(hal->led1.fd, led1_on);
+        duty1 = pet_hal_calc_pwm_duty(hal->led1.mode, now_ms);
     }
 
-    /* LED4: abnormal status indicator */
-    bool led4_on = false;
-    switch (hal->led4.mode) {
-        case LED_SOLID:
-            led4_on = true;
-            break;
-        case LED_BLINK_SLOW:
-            led4_on = (now_ms / 500U) % 2U == 0U;
-            break;
-        case LED_BLINK_FAST:
-            led4_on = (now_ms / 150U) % 2U == 0U;
-            break;
-        case LED_OFF:
-        default:
-            led4_on = false;
-            break;
-    }
-    hal->led4.physical_on = led4_on;
+    hal->led1.duty_pct = duty1;
+    hal->led1.physical_on = (duty1 > 0U);
     if (!hal->sim_mode) {
-        gpio_set_value(hal->led4.fd, led4_on);
+        atomic_store(&hal->led1.pwm_duty, (int)duty1);
+        if (!hal->pwm_thread_started) {
+            gpio_set_value(hal->led1.fd, duty1 >= 50U);
+        }
+    }
+
+    /* LED4: abnormal status breathing/solid indicator */
+    uint8_t duty4 = pet_hal_calc_pwm_duty(hal->led4.mode, now_ms);
+    hal->led4.duty_pct = duty4;
+    hal->led4.physical_on = (duty4 > 0U);
+    if (!hal->sim_mode) {
+        atomic_store(&hal->led4.pwm_duty, (int)duty4);
+        if (!hal->pwm_thread_started) {
+            gpio_set_value(hal->led4.fd, duty4 >= 50U);
+        }
     }
 
     if (hal->sim_mode && hal->sim_last_beep != BEEP_NONE && now_ms >= hal->sim_beep_until_ms) {

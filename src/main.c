@@ -49,7 +49,7 @@ static void print_usage(const char *prog) {
 
 static void print_sim_frame(const OledCanvas *canvas, const PetHal *hal, const PetState *pet) {
     printf("\n[SIM] Mood=%-6s LV.%u SAT=%.1f HAP=%.1f ENG=%.1f AFF=%.1f VIT=%.1f "
-           "| LED1=%s LED4=%s BUZ=%s\n",
+           "| LED1=%3u%% LED4=%3u%% BUZ=%s\n",
            pet_mood_name(pet->mood),
            (unsigned)pet->level,
            (double)pet->satiety,
@@ -57,8 +57,8 @@ static void print_sim_frame(const OledCanvas *canvas, const PetHal *hal, const P
            (double)pet->energy,
            (double)pet->affinity,
            (double)pet->vitality,
-           hal->led1.physical_on ? "ON" : "off",
-           hal->led4.physical_on ? "ON" : "off",
+           (unsigned)hal->led1.duty_pct,
+           (unsigned)hal->led4.duty_pct,
            beep_name(hal->sim_last_beep));
     pet_ui_dump_ascii(canvas, stdout);
     fflush(stdout);

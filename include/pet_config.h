@@ -45,9 +45,10 @@
 /* Key debounce: 2 consecutive low samples at 25 ms tick (25..50 ms > 20 ms bounce) */
 #define KEY_DEBOUNCE_SAMPLES 2U
 
-/* ADXL345 zero-point calibration, EMA filtering, and motion grading */
+/* ADXL345 zero-point calibration, 1D Kalman filtering, and motion grading */
 #define ADXL_CAL_SAMPLES      10U
-#define ADXL_EMA_ALPHA        0.25f
+#define ADXL_KF_Q             0.25f /* process noise covariance */
+#define ADXL_KF_R             2.50f /* measurement noise covariance */
 #define ADXL_ENERGY_ALPHA     0.35f
 #define ADXL_PET_MIN_DEG      12.0f
 #define ADXL_PET_MAX_DEG      38.0f
@@ -62,9 +63,10 @@
 
 /*
  * SHT20 dual-scale adaptive comfort index (CI in [0, 100]):
- * Board self-heating keeps SHT20 around 47-48 C in normal operation.
+ * Fast channel uses 1D Kalman filter; slow baseline absorbs ~47-48 C board heat.
  */
-#define SHT20_FAST_ALPHA          0.25f
+#define SHT20_KF_Q                0.08f
+#define SHT20_KF_R                0.80f
 #define SHT20_BASE_ALPHA          0.01f
 #define SHT20_BASE_FREEZE_DT      2.5f
 #define SHT20_BASE_FREEZE_DH      6.0f
@@ -78,6 +80,14 @@
 #define SHT20_CI_EXIT_UNCOMFORT   52.0f
 #define SHT20_CI_COMFORT_HIGH     75.0f
 #define SHT20_MAX_DECAY_MULT      2.5f
+
+/* Software PWM breathing LED parameters (100 Hz carrier = 10 ms period) */
+#define LED_PWM_PERIOD_US         10000U
+#define LED_BREATHE_SLEEP_MS      3200U
+#define LED_BREATHE_CALM_MS       2400U
+#define LED_BREATHE_HAPPY_MS      1600U
+#define LED_BREATHE_WARN_MS       1400U
+#define LED_BREATHE_URGENT_MS     500U
 
 /* Pet attributes & growth thresholds */
 #define PET_STAT_MIN          0.0f

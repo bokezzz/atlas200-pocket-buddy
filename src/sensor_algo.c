@@ -25,6 +25,32 @@ static bool cooldown_elapsed(uint64_t last_ms, uint64_t now_ms, uint64_t cooldow
     return (now_ms - last_ms) >= cooldown_ms;
 }
 
+void kalman1d_init(Kalman1D *kf, float q, float r, float init_x, float init_p) {
+    if (kf == NULL) {
+        return;
+    }
+    kf->x = init_x;
+    kf->p = (init_p > 0.0f) ? init_p : 1.0f;
+    kf->q = (q > 0.0f) ? q : 0.01f;
+    kf->r = (r > 0.0f) ? r : 0.1f;
+    kf->k = 0.0f;
+}
+
+float kalman1d_update(Kalman1D *kf, float measurement) {
+    if (kf == NULL) {
+        return measurement;
+    }
+    /* Predict */
+    float p_pred = kf->p + kf->q;
+    /* Update */
+    float denom = p_pred + kf->r;
+    float k = (denom > 1e-9f) ? (p_pred / denom) : 1.0f;
+    kf->x = kf->x + k * (measurement - kf->x);
+    kf->p = (1.0f - k) * p_pred;
+    kf->k = k;
+    return kf->x;
+}
+
 void adxl_algo_init(AdxlAlgoState *st) {
     if (st == NULL) {
         return;
@@ -52,6 +78,8 @@ MotionEvent adxl_algo_update(AdxlAlgoState *st,
         if (st->cal_count >= ADXL_CAL_SAMPLES) {
             st->base_ax = st->cal_sum_x / (float)st->cal_count;
             st->base_ay = st->cal_sum_y / (float)st->cal_count;
+            kalman1d_init(&st->kf_ax, ADXL_KF_Q, ADXL_KF_R, st->base_ax, 1.0f);
+            kalman1d_init(&st->kf_ay, ADXL_KF_Q, ADXL_KF_R, st->base_ay, 1.0f);
             st->filt_ax = st->base_ax;
             st->filt_ay = st->base_ay;
             st->filt_init = true;
@@ -61,6 +89,8 @@ MotionEvent adxl_algo_update(AdxlAlgoState *st,
     }
 
     if (!st->filt_init) {
+        kalman1d_init(&st->kf_ax, ADXL_KF_Q, ADXL_KF_R, raw_ax_deg, 1.0f);
+        kalman1d_init(&st->kf_ay, ADXL_KF_Q, ADXL_KF_R, raw_ay_deg, 1.0f);
         st->filt_ax = raw_ax_deg;
         st->filt_ay = raw_ay_deg;
         st->prev_raw_ax = raw_ax_deg;
@@ -68,18 +98,22 @@ MotionEvent adxl_algo_update(AdxlAlgoState *st,
         st->filt_init = true;
     }
 
-    /* Dynamic step (deg/sample) and linear g-shock */
+    /* Dynamic step (deg/sample), Kalman innovation, and linear g-shock */
     float raw_dx = raw_ax_deg - st->prev_raw_ax;
     float raw_dy = raw_ay_deg - st->prev_raw_ay;
     float frame_step = sqrtf(raw_dx * raw_dx + raw_dy * raw_dy);
     float g_shock = fabsf(mag_g - 1.0f);
 
+    float innov_x = raw_ax_deg - st->kf_ax.x;
+    float innov_y = raw_ay_deg - st->kf_ay.x;
+    st->innovation_deg = sqrtf(innov_x * innov_x + innov_y * innov_y);
+
     st->prev_raw_ax = raw_ax_deg;
     st->prev_raw_ay = raw_ay_deg;
 
-    /* EMA low-pass filtering for static angle and motion energy */
-    st->filt_ax = ADXL_EMA_ALPHA * raw_ax_deg + (1.0f - ADXL_EMA_ALPHA) * st->filt_ax;
-    st->filt_ay = ADXL_EMA_ALPHA * raw_ay_deg + (1.0f - ADXL_EMA_ALPHA) * st->filt_ay;
+    /* 1D Kalman filtering for static tilt angle */
+    st->filt_ax = kalman1d_update(&st->kf_ax, raw_ax_deg);
+    st->filt_ay = kalman1d_update(&st->kf_ay, raw_ay_deg);
 
     float d_base_x = st->filt_ax - st->base_ax;
     float d_base_y = st->filt_ay - st->base_ay;
@@ -181,16 +215,16 @@ void env_algo_update(EnvAlgoState *st, float temp_c, float hum_rh) {
     st->available = true;
 
     if (!st->initialized) {
+        kalman1d_init(&st->kf_temp, SHT20_KF_Q, SHT20_KF_R, temp_c, 1.0f);
+        kalman1d_init(&st->kf_hum, SHT20_KF_Q, SHT20_KF_R, hum_rh, 1.0f);
         st->fast_temp = temp_c;
         st->fast_hum = hum_rh;
         st->base_temp = temp_c;
         st->base_hum = hum_rh;
         st->initialized = true;
     } else {
-        st->fast_temp = SHT20_FAST_ALPHA * temp_c
-                      + (1.0f - SHT20_FAST_ALPHA) * st->fast_temp;
-        st->fast_hum = SHT20_FAST_ALPHA * hum_rh
-                     + (1.0f - SHT20_FAST_ALPHA) * st->fast_hum;
+        st->fast_temp = kalman1d_update(&st->kf_temp, temp_c);
+        st->fast_hum = kalman1d_update(&st->kf_hum, hum_rh);
 
         /*
          * Conditional baseline tracking:

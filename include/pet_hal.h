@@ -42,12 +42,15 @@ typedef struct {
 } DebouncedKey;
 
 typedef struct {
-    int       gpio_num;
-    int       fd;
-    LedMode   mode;
-    bool      physical_on;
-    uint64_t  pulse_until_ms;
-    uint64_t  last_toggle_ms;
+    int        gpio_num;
+    int        fd;
+    LedMode    mode;
+    LedMode    base_mode;
+    bool       physical_on;
+    uint8_t    duty_pct;    /* 0..100 for sim/UI inspection */
+    atomic_int pwm_duty;    /* 0..100 read by software PWM thread */
+    uint64_t   pulse_until_ms;
+    uint64_t   last_toggle_ms;
 } LedState;
 
 typedef struct {
@@ -78,6 +81,9 @@ typedef struct {
     DebouncedKey key_s3;
     LedState     led1;
     LedState     led4;
+    pthread_t    pwm_thread;
+    bool         pwm_thread_started;
+    atomic_int   pwm_shutdown;
     BuzzerState  buzzer;
 
     /* I2C bus (shared by OLED and SHT20) */
@@ -106,10 +112,11 @@ void pet_hal_deinit(PetHal *hal);
 void pet_hal_poll_keys(PetHal *hal, KeyEvent *ev);
 void pet_hal_poll_sim_stdin(PetHal *hal, SimInput *in);
 
-void pet_hal_apply_output(PetHal *hal, const PetOutputCmd *cmd, uint64_t now_ms);
-void pet_hal_trigger_beep(PetHal *hal, BuzzerPattern pat, uint64_t now_ms);
-void pet_hal_test_buzzer(PetHal *hal);
-void pet_hal_update_leds(PetHal *hal, uint64_t now_ms);
+void    pet_hal_apply_output(PetHal *hal, const PetOutputCmd *cmd, uint64_t now_ms);
+void    pet_hal_trigger_beep(PetHal *hal, BuzzerPattern pat, uint64_t now_ms);
+void    pet_hal_test_buzzer(PetHal *hal);
+uint8_t pet_hal_calc_pwm_duty(LedMode mode, uint64_t now_ms);
+void    pet_hal_update_leds(PetHal *hal, uint64_t now_ms);
 
 bool pet_hal_read_adxl(PetHal *hal, float *ax_deg, float *ay_deg, float *mag_g);
 void pet_hal_sht20_step(PetHal *hal,

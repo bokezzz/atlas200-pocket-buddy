@@ -8,8 +8,34 @@
 
 #include "pet_config.h"
 #include "pet_core.h"
+#include "pet_hal.h"
 #include "pet_ui.h"
 #include "sensor_algo.h"
+
+static void test_kalman1d_noise_reduction(void) {
+    Kalman1D kf;
+    kalman1d_init(&kf, ADXL_KF_Q, ADXL_KF_R, 0.0f, 1.0f);
+
+    /* Feed synthetic +/-4.0 deg jitter around true angle 15.0 deg */
+    const float truth = 15.0f;
+    float raw_sse = 0.0f;
+    float filt_sse = 0.0f;
+    for (int i = 0; i < 60; i++) {
+        float noise = (i % 2 == 0) ? 4.0f : -4.0f;
+        float meas = truth + noise;
+        float est = kalman1d_update(&kf, meas);
+        if (i >= 20) {
+            raw_sse += (meas - truth) * (meas - truth);
+            filt_sse += (est - truth) * (est - truth);
+        }
+    }
+    assert(kf.k > 0.05f && kf.k < 0.6f);
+    assert(filt_sse < raw_sse * 0.15f); /* >85% MSE reduction */
+    assert(fabsf(kf.x - truth) < 1.5f);
+
+    printf("[PASS] test_kalman1d_noise_reduction (K=%.3f, raw_mse=%.2f -> kf_mse=%.2f)\n",
+           (double)kf.k, (double)(raw_sse / 40.0f), (double)(filt_sse / 40.0f));
+}
 
 static void test_adxl_algo(void) {
     AdxlAlgoState st;
@@ -212,19 +238,20 @@ static void test_pet_core_rules_and_hysteresis(void) {
     pet_core_on_key_s3(&pet, t + 65000U, &out);
     assert(fabsf(pet.energy - 50.0f) < 0.1f); /* +10 instead of +20 */
 
-    /* SLEEPY blocks Play */
+    /* SLEEPY blocks Play and switches LED1 to slow sleep breathing */
     pet.satiety = 80.0f;
     pet.energy = 20.0f;
     pet.happiness = 70.0f;
     pet_core_tick(&pet, t + 66000U, &out);
     assert(pet.is_sleepy);
     assert(pet.mood == MOOD_SLEEPY);
+    assert(out.led1_mode == LED_BREATHE_SLEEP);
     pet.selected_menu = MENU_PLAY;
     float e_before_play = pet.energy;
     pet_core_on_key_s3(&pet, t + 70000U, &out);
     assert(pet.energy == e_before_play);
 
-    /* SICK triggers at low stats, emits BEEP_SICK, blocks Play, reminds after 25 s, never dies */
+    /* SICK triggers at low stats, emits BEEP_SICK, urgent LED4 breathing, never dies */
     pet.satiety = 0.0f;
     pet.energy = 0.0f;
     pet.happiness = 0.0f;
@@ -232,7 +259,8 @@ static void test_pet_core_rules_and_hysteresis(void) {
     assert(pet.is_sick);
     assert(pet.mood == MOOD_SICK);
     assert(out.beep == BEEP_SICK);
-    assert(out.led4_mode == LED_BLINK_FAST);
+    assert(out.led1_mode == LED_OFF);
+    assert(out.led4_mode == LED_BREATHE_URGENT);
     assert(pet.satiety >= 0.0f && pet.energy >= 0.0f && pet.happiness >= 0.0f);
 
     pet_core_tick(&pet, t + 71000U + SICK_REMINDER_MS + 100U, &out);
@@ -436,10 +464,48 @@ static void test_oled_ui_render(void) {
     printf("[PASS] test_oled_ui_render\n");
 }
 
+static void test_pwm_breathing_curves(void) {
+    /* Peak at half-period, trough at 0 and full period */
+    uint8_t sleep_min = pet_hal_calc_pwm_duty(LED_BREATHE_SLEEP, 0U);
+    uint8_t sleep_mid = pet_hal_calc_pwm_duty(LED_BREATHE_SLEEP, LED_BREATHE_SLEEP_MS / 4U);
+    uint8_t sleep_max = pet_hal_calc_pwm_duty(LED_BREATHE_SLEEP, LED_BREATHE_SLEEP_MS / 2U);
+    assert(sleep_min <= 5U);
+    assert(sleep_max >= 78U && sleep_max <= 80U);
+    assert(sleep_mid > sleep_min && sleep_mid < sleep_max);
+
+    uint8_t happy_max = pet_hal_calc_pwm_duty(LED_BREATHE_HAPPY, LED_BREATHE_HAPPY_MS / 2U);
+    assert(happy_max == 100U);
+
+    uint8_t urgent_min = pet_hal_calc_pwm_duty(LED_BREATHE_URGENT, 0U);
+    uint8_t urgent_max = pet_hal_calc_pwm_duty(LED_BREATHE_URGENT, LED_BREATHE_URGENT_MS / 2U);
+    assert(urgent_min == 0U && urgent_max == 100U);
+
+    /* Action pulse overlay restores base breathing mode after 300 ms */
+    PetHal hal;
+    HalConfig cfg = {true, false, NULL, NULL};
+    assert(pet_hal_init(&hal, &cfg) == 0);
+    PetOutputCmd cmd = {BEEP_NONE, false, LED_BREATHE_SLEEP, LED_OFF};
+    pet_hal_apply_output(&hal, &cmd, 1000U);
+    assert(hal.led1.base_mode == LED_BREATHE_SLEEP);
+
+    cmd.led1_mode = LED_PULSE_ACTION;
+    pet_hal_apply_output(&hal, &cmd, 1000U);
+    pet_hal_update_leds(&hal, 1050U);
+    assert(hal.led1.mode == LED_PULSE_ACTION && hal.led1.duty_pct == 100U);
+
+    pet_hal_update_leds(&hal, 1350U);
+    assert(hal.led1.mode == LED_BREATHE_SLEEP);
+    pet_hal_deinit(&hal);
+
+    printf("[PASS] test_pwm_breathing_curves\n");
+}
+
 int main(void) {
+    test_kalman1d_noise_reduction();
     test_adxl_algo();
     test_env_algo();
     test_pet_core_rules_and_hysteresis();
+    test_pwm_breathing_curves();
     test_storage_roundtrip_and_corrupt();
     test_oled_ui_render();
     printf("ALL TESTS PASSED\n");

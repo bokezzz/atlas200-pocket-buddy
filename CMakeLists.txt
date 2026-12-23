@@ -30,7 +30,8 @@ target_link_libraries(pocket_buddy m pthread)
 enable_testing()
 add_executable(test_pet
     tests/test_pet.c
+    src/pet_hal.c
     ${CORE_SOURCES}
 )
-target_link_libraries(test_pet m)
+target_link_libraries(test_pet m pthread)
 add_test(NAME pet_unit_tests COMMAND test_pet)

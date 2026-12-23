@@ -79,16 +79,33 @@ static bool is_abnormal_mood(PetMood mood) {
            mood == MOOD_UNCOMFORT;
 }
 
+static LedMode led1_for_mood(PetMood mood) {
+    switch (mood) {
+        case MOOD_HAPPY:
+            return LED_BREATHE_HAPPY;
+        case MOOD_SLEEPY:
+            return LED_BREATHE_SLEEP;
+        case MOOD_SICK:
+        case MOOD_SCARED:
+            return LED_OFF;
+        case MOOD_NORMAL:
+        case MOOD_HUNGRY:
+        case MOOD_UNCOMFORT:
+        default:
+            return LED_BREATHE_CALM;
+    }
+}
+
 static LedMode led4_for_mood(PetMood mood) {
     switch (mood) {
         case MOOD_SCARED:
         case MOOD_SICK:
-            return LED_BLINK_FAST;
+            return LED_BREATHE_URGENT;
         case MOOD_SLEEPY:
         case MOOD_HUNGRY:
             return LED_SOLID;
         case MOOD_UNCOMFORT:
-            return LED_BLINK_SLOW;
+            return LED_BREATHE_WARN;
         default:
             return LED_OFF;
     }
@@ -193,6 +210,9 @@ static void update_mood_machine(PetState *pet, uint64_t now_ms, PetOutputCmd *ou
     }
 
     if (out != NULL) {
+        if (out->led1_mode == LED_OFF) {
+            out->led1_mode = led1_for_mood(pet->mood);
+        }
         out->led4_mode = led4_for_mood(pet->mood);
     }
 }
