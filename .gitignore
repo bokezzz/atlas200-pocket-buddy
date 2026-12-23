@@ -1,0 +1,4 @@
+build/
+pet_save.txt
+*.tmp
+*.o

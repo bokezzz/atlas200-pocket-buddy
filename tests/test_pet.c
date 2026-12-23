@@ -1,0 +1,414 @@
+#define _POSIX_C_SOURCE 200809L
+
+#include <assert.h>
+#include <math.h>
+#include <stdio.h>
+#include <string.h>
+#include <unistd.h>
+
+#include "pet_config.h"
+#include "pet_core.h"
+#include "pet_ui.h"
+#include "sensor_algo.h"
+
+static void test_adxl_algo(void) {
+    AdxlAlgoState st;
+    adxl_algo_init(&st);
+
+    uint64_t t = 1000U;
+    /* 10-sample calibration with slight static board bias (2 deg, -1 deg) */
+    for (uint32_t i = 0; i < ADXL_CAL_SAMPLES; i++) {
+        assert(adxl_algo_update(&st, 2.0f, -1.0f, 1.0f, t) == MOTION_NONE);
+        t += ADXL_POLL_MS;
+    }
+    assert(st.calibrated);
+    assert(fabsf(st.base_ax - 2.0f) < 0.01f);
+    assert(fabsf(st.base_ay + 1.0f) < 0.01f);
+
+    /* Gentle tilt to +22 deg -> should emit MOTION_PET once after settling */
+    int pet_count = 0;
+    for (int i = 0; i < 20; i++) {
+        MotionEvent ev = adxl_algo_update(&st, 22.0f, -1.0f, 1.0f, t);
+        if (ev == MOTION_PET) {
+            pet_count++;
+        } else {
+            assert(ev == MOTION_NONE);
+        }
+        t += ADXL_POLL_MS;
+    }
+    assert(pet_count == 1);
+    assert(st.locked);
+
+    /* Keeping tilted even past cooldown must NOT re-trigger (Schmitt lock) */
+    t += MOTION_COOLDOWN_MS + 1000U;
+    for (int i = 0; i < 10; i++) {
+        assert(adxl_algo_update(&st, 22.0f, -1.0f, 1.0f, t) == MOTION_NONE);
+        t += ADXL_POLL_MS;
+    }
+    assert(st.locked);
+
+    /* Return to flat baseline -> unlock after decay & unlock ticks */
+    for (int i = 0; i < 20; i++) {
+        assert(adxl_algo_update(&st, 2.0f, -1.0f, 1.0f, t) == MOTION_NONE);
+        t += ADXL_POLL_MS;
+    }
+    assert(!st.locked);
+
+    /* Rhythmic shake (+/-15 deg alternating) -> should emit MOTION_PLAY */
+    int play_count = 0;
+    for (int i = 0; i < 15; i++) {
+        float ax = (i % 2 == 0) ? 17.0f : -13.0f;
+        MotionEvent ev = adxl_algo_update(&st, ax, -1.0f, 1.05f, t);
+        if (ev == MOTION_PLAY) {
+            play_count++;
+        }
+        t += ADXL_POLL_MS;
+    }
+    assert(play_count == 1);
+    assert(st.locked);
+
+    /* Knock / shock (high g_shock) interrupts lock and emits MOTION_SCARE */
+    t += SCARE_COOLDOWN_MS + 1000U;
+    assert(adxl_algo_update(&st, 2.0f, -1.0f, 2.1f, t) == MOTION_SCARE);
+
+    /* Immediate second knock blocked by scare cooldown */
+    t += 500U;
+    assert(adxl_algo_update(&st, 55.0f, -1.0f, 2.3f, t) == MOTION_NONE);
+
+    printf("[PASS] test_adxl_algo\n");
+}
+
+static void test_env_algo(void) {
+    EnvAlgoState env;
+    env_algo_init(&env);
+
+    /* Simulate slow on-board Ascend 310 warm-up: 30 C -> 48 C gradually */
+    float temp = 30.0f;
+    for (int i = 0; i < 1200; i++) {
+        env_algo_update(&env, temp, 32.0f);
+        if (temp < 48.0f) {
+            temp += 0.015f;
+        }
+    }
+    assert(env.available);
+    assert(!env.uncomfortable);
+    assert(env.comfort_index > 85.0f);
+    assert(fabsf(env.decay_mult - 1.0f) < 0.05f);
+
+    float baseline_before_spike = env.base_hum;
+
+    /* Sudden breath humidity spike (+35% RH) drops CI < 40 and freezes baseline */
+    for (int i = 0; i < 12; i++) {
+        env_algo_update(&env, 48.5f, 67.0f);
+    }
+    assert(env.comfort_index < SHT20_CI_ENTER_UNCOMFORT);
+    assert(env.uncomfortable);
+    assert(env.decay_mult > 1.5f);
+    assert(fabsf(env.base_hum - baseline_before_spike) < 0.8f);
+
+    /* Partial recovery inside hysteresis band (CI around 46) stays uncomfortable */
+    env_algo_update(&env, 48.0f, 32.0f);
+    while (env.comfort_index < 43.0f) {
+        env_algo_update(&env, 48.0f, 32.0f);
+    }
+    if (env.comfort_index <= SHT20_CI_EXIT_UNCOMFORT) {
+        assert(env.uncomfortable);
+    }
+
+    /* Full recovery back to normal clears uncomfortable flag */
+    for (int i = 0; i < 30; i++) {
+        env_algo_update(&env, 48.0f, 32.0f);
+    }
+    assert(env.comfort_index > 85.0f);
+    assert(!env.uncomfortable);
+    assert(fabsf(env.decay_mult - 1.0f) < 0.05f);
+
+    /* Unavailable sensor does not trigger fake discomfort */
+    env_algo_mark_unavailable(&env);
+    assert(!env.available);
+    assert(!env.uncomfortable);
+    assert(fabsf(env.decay_mult - 1.0f) < 0.001f);
+
+    printf("[PASS] test_env_algo\n");
+}
+
+static void test_pet_core_rules_and_hysteresis(void) {
+    PetState pet;
+    PetOutputCmd out;
+    uint64_t t = 10000U;
+
+    pet_core_init(&pet, t);
+    assert(pet.level == 1U);
+    assert(pet.mood == MOOD_HAPPY);
+
+    /* S2 cycles menu Feed -> Play -> Rest -> Feed */
+    assert(pet.selected_menu == MENU_FEED);
+    pet_core_on_key_s2(&pet, t, &out);
+    assert(pet.selected_menu == MENU_PLAY);
+    assert(out.mute_now);
+    pet_core_on_key_s2(&pet, t, &out);
+    assert(pet.selected_menu == MENU_REST);
+    pet_core_on_key_s2(&pet, t, &out);
+    assert(pet.selected_menu == MENU_FEED);
+
+    /* S3 Feed action increases SAT/HAP/AFF and respects cooldown */
+    float sat_before = pet.satiety;
+    pet_core_on_key_s3(&pet, t, &out);
+    assert(pet.satiety == sat_before + PET_FEED_SAT);
+    assert(out.led1_mode == LED_PULSE_ACTION);
+
+    float sat_after_first = pet.satiety;
+    pet_core_on_key_s3(&pet, t + 500U, &out); /* within 2 s cooldown */
+    assert(pet.satiety == sat_after_first);
+
+    /* Hunger couples happiness decay (2x) and halves REST gain */
+    pet.satiety = 20.0f;
+    pet.happiness = 60.0f;
+    pet.energy = 50.0f;
+    pet_core_tick(&pet, t + 1000U, &out);
+    assert(pet.is_hungry);
+    assert(pet.mood == MOOD_HUNGRY);
+    assert(out.beep == BEEP_ALERT);
+    assert(out.led4_mode == LED_SOLID);
+
+    /* Hysteresis: raising SAT to 30 stays hungry (exit threshold is 33) */
+    pet.satiety = 30.0f;
+    pet_core_tick(&pet, t + 1025U, &out);
+    assert(pet.is_hungry);
+    assert(pet.mood == MOOD_HUNGRY);
+
+    /* Happiness decays at 2x when hungry vs normal */
+    float h_hungry_start = pet.happiness;
+    pet_core_tick(&pet, t + 61025U, &out); /* +1 minute */
+    float drop_hungry = h_hungry_start - pet.happiness;
+
+    PetState pet_norm;
+    pet_core_init(&pet_norm, t);
+    pet_norm.satiety = 80.0f;
+    pet_norm.happiness = 60.0f;
+    pet_norm.energy = 50.0f;
+    pet_core_tick(&pet_norm, t + 1000U, &out);
+    float h_norm_start = pet_norm.happiness;
+    pet_core_tick(&pet_norm, t + 61000U, &out); /* +1 minute */
+    float drop_norm = h_norm_start - pet_norm.happiness;
+    assert(drop_hungry > drop_norm * 1.8f);
+
+    /* Halved rest gain when hungry */
+    pet.selected_menu = MENU_REST;
+    pet.energy = 40.0f;
+    pet_core_on_key_s3(&pet, t + 65000U, &out);
+    assert(fabsf(pet.energy - 50.0f) < 0.1f); /* +10 instead of +20 */
+
+    /* SLEEPY blocks Play */
+    pet.satiety = 80.0f;
+    pet.energy = 20.0f;
+    pet.happiness = 70.0f;
+    pet_core_tick(&pet, t + 66000U, &out);
+    assert(pet.is_sleepy);
+    assert(pet.mood == MOOD_SLEEPY);
+    pet.selected_menu = MENU_PLAY;
+    float e_before_play = pet.energy;
+    pet_core_on_key_s3(&pet, t + 70000U, &out);
+    assert(pet.energy == e_before_play);
+
+    /* SICK triggers at low stats, emits BEEP_SICK, blocks Play, reminds after 25 s, never dies */
+    pet.satiety = 0.0f;
+    pet.energy = 0.0f;
+    pet.happiness = 0.0f;
+    pet_core_tick(&pet, t + 71000U, &out);
+    assert(pet.is_sick);
+    assert(pet.mood == MOOD_SICK);
+    assert(out.beep == BEEP_SICK);
+    assert(out.led4_mode == LED_BLINK_FAST);
+    assert(pet.satiety >= 0.0f && pet.energy >= 0.0f && pet.happiness >= 0.0f);
+
+    pet_core_tick(&pet, t + 71000U + SICK_REMINDER_MS + 100U, &out);
+    assert(out.beep == BEEP_SICK);
+
+    /* Pressing S2 mutes alert and postpones reminder */
+    pet_core_on_key_s2(&pet, t + 71000U + SICK_REMINDER_MS + 200U, &out);
+    assert(out.mute_now);
+    assert(pet.muted_alert);
+    pet_core_tick(&pet, t + 71000U + 2U * SICK_REMINDER_MS + 500U, &out);
+    assert(out.beep == BEEP_NONE);
+
+    /* SCARED overrides SICK priority temporarily */
+    pet_core_on_motion(&pet, MOTION_SCARE, t + 130000U, &out);
+    assert(pet.mood == MOOD_SCARED);
+    assert(out.beep == BEEP_SCARED);
+    pet_core_tick(&pet, t + 130000U + SCARED_DURATION_MS + 100U, &out);
+    assert(pet.mood == MOOD_SICK);
+
+    /* Level-up LV.1 -> LV.2 -> LV.3 and decay resistance */
+    pet_core_init(&pet, t);
+    pet.affinity = 29.0f;
+    pet_core_tick(&pet, t + 100U, &out);
+    assert(pet.level == 1U);
+    pet_core_on_motion(&pet, MOTION_PET, t + 5000U, &out); /* +2 affinity => 31 */
+    assert(pet.level == 2U);
+    assert(out.beep == BEEP_LEVELUP);
+    assert(out.led1_mode == LED_PULSE_LEVELUP);
+
+    pet.affinity = 69.0f;
+    pet_core_tick(&pet, t + 5100U, &out);
+    pet_core_on_motion(&pet, MOTION_PET, t + 15000U, &out); /* +2 affinity => 71 */
+    assert(pet.level == 3U);
+    assert(out.beep == BEEP_LEVELUP);
+
+    /* Compare LV.3 decay vs LV.1 decay over 10 minutes */
+    PetState lv1, lv3;
+    pet_core_init(&lv1, t);
+    pet_core_init(&lv3, t);
+    lv3.affinity = 80.0f;
+    pet_core_tick(&lv3, t + 100U, &out);
+    assert(lv3.level == 3U);
+    pet_core_tick(&lv1, t + 600000U, &out);
+    pet_core_tick(&lv3, t + 600100U, &out);
+    assert(lv3.satiety > lv1.satiety);
+
+    /* Sensor fault degrades gracefully (no false UNCOMF) */
+    EnvAlgoState env;
+    env_algo_init(&env);
+    for (int i = 0; i < 12; i++) {
+        env_algo_update(&env, 62.0f, 85.0f);
+    }
+    pet_core_on_env(&pet, &env);
+    assert(pet.sht20_ok && pet.is_uncomfort);
+    env_algo_mark_unavailable(&env);
+    pet_core_on_env(&pet, &env);
+    assert(!pet.sht20_ok && !pet.is_uncomfort);
+
+    printf("[PASS] test_pet_core_rules_and_hysteresis\n");
+}
+
+static void test_storage_roundtrip_and_corrupt(void) {
+    const char *path = "/tmp/test_pocket_buddy_save.txt";
+    unlink(path);
+
+    PetState saved;
+    pet_core_init(&saved, 5000U);
+    saved.satiety = 42.5f;
+    saved.happiness = 66.25f;
+    saved.energy = 19.0f;
+    saved.affinity = 75.5f;
+    assert(pet_storage_save(&saved, path) == 0);
+
+    PetState loaded;
+    assert(pet_storage_load(&loaded, path, 9000U) == 0);
+    assert(fabsf(loaded.satiety - 42.5f) < 0.05f);
+    assert(fabsf(loaded.happiness - 66.25f) < 0.05f);
+    assert(fabsf(loaded.energy - 19.0f) < 0.05f);
+    assert(fabsf(loaded.affinity - 75.5f) < 0.05f);
+    assert(loaded.level == 3U);
+    assert(loaded.mood == MOOD_SLEEPY);
+
+    /* Corrupt file falls back cleanly to defaults */
+    FILE *fp = fopen(path, "w");
+    assert(fp != NULL);
+    fputs("satiety=999\nhappiness=abc\nenergy=-5\naffinity=10\n", fp);
+    fclose(fp);
+    assert(pet_storage_load(&loaded, path, 12000U) != 0);
+    assert(fabsf(loaded.satiety - PET_INIT_SATIETY) < 0.01f);
+    assert(fabsf(loaded.affinity - PET_INIT_AFFINITY) < 0.01f);
+
+    /* Missing file falls back cleanly */
+    unlink(path);
+    assert(pet_storage_load(&loaded, path, 12000U) != 0);
+    assert(fabsf(loaded.energy - PET_INIT_ENERGY) < 0.01f);
+
+    printf("[PASS] test_storage_roundtrip_and_corrupt\n");
+}
+
+static bool canvas_has_ink(const OledCanvas *c) {
+    for (uint8_t p = 0; p < OLED_PAGES; p++) {
+        for (uint32_t x = 0; x < OLED_WIDTH; x++) {
+            if (c->buf[p][x] != 0U) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+static void test_oled_ui_render(void) {
+    OledCanvas canvas;
+    pet_ui_init(&canvas);
+
+    PetState pet;
+    PetOutputCmd out;
+    pet_core_init(&pet, 1000U);
+    pet.sht20_ok = true;
+    pet.temp_c = 47.6f;
+    pet.hum_rh = 32.0f;
+    pet.comfort_index = 98.0f;
+
+    /* Verify all 7 moods render non-empty frames and dirty_pages tracks changes */
+    const PetMood moods[7] = {
+        MOOD_NORMAL, MOOD_HAPPY, MOOD_HUNGRY, MOOD_SLEEPY,
+        MOOD_UNCOMFORT, MOOD_SICK, MOOD_SCARED
+    };
+    for (int i = 0; i < 7; i++) {
+        pet.mood = moods[i];
+        pet.level = (uint8_t)((i % 3) + 1);
+        canvas.dirty_pages = 0U;
+        pet_ui_render(&canvas, &pet, (uint8_t)i);
+        assert(canvas_has_ink(&canvas));
+        assert(canvas.dirty_pages != 0U);
+    }
+
+    /* Print 3 representative screens for visual review */
+    pet_core_init(&pet, 1000U);
+    pet.sht20_ok = true;
+    pet.temp_c = 48.0f;
+    pet.hum_rh = 33.0f;
+    pet.comfort_index = 97.0f;
+    pet.affinity = 78.0f;
+    pet.selected_menu = MENU_PLAY;
+    pet_core_tick(&pet, 1100U, &out);
+    pet_ui_render(&canvas, &pet, 0U);
+    printf("\n--- OLED Preview 1: LV.3 HAPPY (Play selected) ---\n");
+    pet_ui_dump_ascii(&canvas, stdout);
+
+    pet.sht20_ok = true;
+    pet.temp_c = 49.0f;
+    pet.hum_rh = 72.0f;
+    pet.comfort_index = 28.0f;
+    pet.satiety = 12.0f;
+    pet.energy = 10.0f;
+    pet.happiness = 20.0f;
+    pet.level = 2U;
+    pet.affinity = 45.0f;
+    pet.selected_menu = MENU_FEED;
+    pet_core_tick(&pet, 1200U, &out);
+    pet_ui_render(&canvas, &pet, 0U);
+    printf("\n--- OLED Preview 2: LV.2 SICK Alert ---\n");
+    pet_ui_dump_ascii(&canvas, stdout);
+
+    pet.sht20_ok = false;
+    pet.is_sick = false;
+    pet.is_sleepy = false;
+    pet.is_hungry = false;
+    pet.is_uncomfort = false;
+    pet.satiety = 65.0f;
+    pet.energy = 70.0f;
+    pet.happiness = 55.0f;
+    pet.level = 1U;
+    pet.affinity = 12.0f;
+    pet.toast[0] = '\0';
+    pet_core_tick(&pet, 1300U, &out);
+    pet_ui_render(&canvas, &pet, 3U);
+    printf("\n--- OLED Preview 3: LV.1 NORMAL (SHT20 ERR, Blink Frame) ---\n");
+    pet_ui_dump_ascii(&canvas, stdout);
+
+    printf("[PASS] test_oled_ui_render\n");
+}
+
+int main(void) {
+    test_adxl_algo();
+    test_env_algo();
+    test_pet_core_rules_and_hysteresis();
+    test_storage_roundtrip_and_corrupt();
+    test_oled_ui_render();
+    printf("ALL TESTS PASSED\n");
+    return 0;
+}
